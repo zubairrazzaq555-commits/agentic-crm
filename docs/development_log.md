@@ -41,7 +41,7 @@ PROGRESS
 │   ├── 4.2 Sales Domain Agent        ✅  (Sales subdomain classifier, StateGraph, subdomain handlers)
 │   └── 4.3 CLI Intake Layer          ✅  (argparse, DB task lifecycle, orchestrator execution)
 │
-├── Phase 5 — Concrete Providers, CRM Foundation & Routing (IN PROGRESS ⏳)
+├── Phase 5 — Concrete Providers, CRM Foundation & Routing (COMPLETE ✅)
 │   ├── 5.1 OpenRouter Provider       ✅  (BaseProvider, OpenRouter API completions, free models, health checks)
 │   ├── 5.2 LLM-Assisted Orchestrator ✅  (Deterministic + OpenRouter LLM classification fallback)
 │   ├── 5.3 Hierarchy Design          ✅  (4 levels, 20 specialist agents, tools vs agents, 8GB/16GB RAM strategy)
@@ -51,14 +51,14 @@ PROGRESS
 │   ├── 5.7 Local Provider (Ollama)   ✅  (OllamaProvider, local SLM execution, model detection, zero cost)
 │   ├── 5.8 RAM & Lifecycle Mgr       ✅  (ModelLifecycleManager, single-residency load/unload, budget gates)
 │   ├── 5.9 Task-to-Model Router      ✅  (ModelRouter, hardware/mode/health filtering, scoring, atomic leases)
-│   └── 5.10 CRM Agent Routing        ⏳  (NEXT: First CRM Agent Integration with Dynamic Model Routing)
+│   └── 5.10 CRM Agent Routing        ✅  (Grandparent Orchestrator & SalesDomainAgent integration with ModelRouter)
 │
-├── Phase 6 — Reliability & Recovery  ⏳  (Worker, Idempotency, Audit)
+├── Phase 6 — Reliability & Recovery  ⏳  (NEXT: Worker, Idempotency, Audit)
 ├── Phase 7 — First CRM Feature       ⏳  (Leads CRUD, Scoring, Integration)
 └── Phase 8 — API & Scheduling        ⏳  (FastAPI, APScheduler)
 ```
 
-**Last verified test count:** 515 tests passed (exit code 0)
+**Last verified test count:** 542 tests passed (exit code 0)
 
 ---
 
@@ -84,12 +84,47 @@ PROGRESS
 | 5.6 Execution Mode & Model Capability Foundation | Local-first / API-optional / Cost-optimized foundation: ExecutionMode (LOCAL, CLOUD, HYBRID), ModelTier (SLM_SMALL, SLM_MEDIUM, LLM_LARGE), TaskComplexity (DETERMINISTIC, EXTRACTION, CLASSIFICATION, REASONING, PLANNING), ModelDescriptor, optional capability metadata on BaseProvider, strict local isolation guards (LOCAL mode forbids cloud calls; HYBRID requires explicit opt-in for cloud fallback; paid APIs strictly disabled) | `src/config.py`, `src/providers/base.py`, `src/providers/mock_provider.py`, `src/providers/openrouter.py`, `src/providers/__init__.py` | `tests/test_model_capability.py` (20 new tests, 461 total passing) |
 | 5.7 Local Provider (Ollama) | OllamaProvider implementation conforming to BaseProvider: async generation via httpx (/api/generate), health checking (/api/version, /api/tags), installed model detection (list_models, is_model_available), ModelDescriptor inference (SLM_SMALL/MEDIUM/LARGE), $0 local cost ceiling, ProviderManager registration, LOCAL mode compatibility | `src/providers/ollama.py`, `src/providers/__init__.py`, `src/config.py` | `tests/test_ollama_provider.py` (23 new tests, 484 total passing) |
 | 5.8 RAM-Aware Memory Lifecycle Manager | ModelLifecycleManager governing local SLM load/unload in RAM/VRAM. HardwareProfile enum (AUTO, 8gb, 16gb) in Settings, standard-library total system RAM detection, approximate memory budget safety ceilings (≤2.2GB for 8GB profile, ≤5.5GB for 16GB profile), sequential single-model residency locks, Ollama unload via keep_alive: 0, robust eviction/load failure recovery | `src/config.py`, `src/providers/lifecycle.py`, `src/providers/ollama.py`, `src/providers/__init__.py` | `tests/test_memory_lifecycle.py` (31 new tests, 515 total passing) |
+| 5.9 Task-to-Model Router | Dynamic ModelRouter service: RouteRequest, RouteDecision, CandidateModel, hardware profile/RAM filtering, execution mode enforcement (LOCAL, CLOUD, HYBRID), paid API rejection, task complexity matching, candidate scoring ladder, atomic inference lease acquisition with reference counting in ModelLifecycleManager | `src/providers/router.py`, `src/providers/lifecycle.py`, `src/providers/mock_provider.py`, `src/providers/__init__.py` | `tests/test_model_router.py` (18 tests, 533 total passing) |
+| 5.10 CRM Agent Integration | Integrated Grandparent Orchestrator & SalesDomainAgent with ModelRouter: dynamic multi-provider model selection without hardcoding, conversational intent extraction fallback across subdomains, BANT lead qualification reasoning, general sales analysis routing, CLI intake routing metadata display, zero offline regression | `src/agents/orchestrator/`, `src/agents/sales/`, `src/cli/intake.py`, `src/agents/__init__.py`, `src/providers/router.py` | `tests/test_agent_integration.py` (9 tests, 542 total passing) |
 
 ---
 
 ## Current
 
-**Active milestone:** Milestone 5.8 complete (515 passing tests). Ready for Milestone 5.9 — Intelligent Task-to-Model Router (`ModelRouter`).
+**Active milestone:** Milestone 5.10 complete (542 passing tests). Ready for Phase 6 (Reliability & Recovery) — Milestone 6.1 (Worker Loop & Recovery).
+
+**Milestone 5.10 Status:** COMPLETE
+- Integrated `GrandparentOrchestrator` with `ModelRouter`:
+  - `classifier.py` (`create_classifier_node`) dispatches uncertain tasks to `router.route_and_execute()`.
+  - Captures and records `model_used`, `provider_used`, and `routing_decision` in `OrchestratorState`.
+  - Preserves deterministic regex rules as primary, with safe fallback to "unknown" domain on error.
+  - Passes injected router down to domain handlers (e.g., `SalesDomainAgent`).
+- Integrated `SalesDomainAgent` with `ModelRouter`:
+  - `handlers.py` integrates LLM intent extraction (`llm_extract_sales_intent`) when regex intent parsing fails.
+  - Added cross-subdomain dispatching (`_dispatch_extracted_intent`) so conversational requests with misleading keywords (e.g. "onboard into pipeline") transparently route to the right subdomain handler.
+  - Added BANT lead qualification reasoning via `ModelRouter` in `qualify_lead`.
+  - Added strategic sales reasoning and pipeline analysis in `_async_general_sales`.
+  - Added automatic fallback to `_async_general_sales` for conversational analysis/recommendation queries.
+  - Recorded `model_used`, `provider_used`, and `routing_decision` in `SalesAgentState` across all subdomain handlers.
+  - Preserved synchronous event loop compatibility for `SalesDomainAgent.execute()`.
+- Enhanced CLI Intake Layer:
+  - `src/cli/intake.py` accepts optional `router` in `submit_task()`, passing it to the orchestrator.
+  - `format_task_output()` displays `Model Used` and routing decision in human-readable output.
+- Enhanced Mock Provider & Candidate Filtering:
+  - `MockProvider` supports keyword-based and callable custom responses.
+  - `router.py` enforces hard candidate filtering on `descriptor.supported_complexities`.
+- Added comprehensive end-to-end integration tests in `tests/test_agent_integration.py` (9 tests).
+- Verified full test suite: 542/542 passed (0 failures, 1 pre-existing warning).
+
+**Milestone 5.9 Status:** COMPLETE
+- Implemented `ModelRouter` in `src/providers/router.py`:
+  - `RouteTargetType` (`DETERMINISTIC`, `MODEL`, `REJECTED`).
+  - `RouteRequest` and `RouteDecision`.
+  - Strict execution mode enforcement (`LOCAL`, `CLOUD`, `HYBRID`).
+  - $0 cost ceiling (strictly forbids paid APIs).
+  - RAM budget checking against resolved hardware profile.
+  - Candidate scoring ladder preferring lower tiers, local providers, and free cloud providers.
+  - Atomic inference lease acquisition with reference counting in `ModelLifecycleManager`.
 
 **Milestone 5.8 Status:** COMPLETE
 - Implemented `HardwareProfile` enum (`AUTO`, `PROFILE_8GB`, `PROFILE_16GB`) in `src/config.py`.
@@ -200,14 +235,14 @@ None currently.
 
 ## Next Step
 
-**Milestone 5.6 — Execution Mode & Model Capability Foundation**
+**Phase 6 — Reliability & Recovery: Milestone 6.1 — Worker Loop & Recovery**
 
-Establish the multi-tier execution mode architecture and model capability taxonomy:
-- Add `ExecutionMode` (`LOCAL`, `CLOUD`, `HYBRID`) and `allow_cloud_fallback` configuration to `Settings`.
-- Enforce strict mode boundaries: `LOCAL` mode never makes external network calls; `HYBRID` mode only calls cloud fallback if `allow_cloud_fallback=True`.
-- Define `ModelDescriptor`, `ModelTier` (`SLM_SMALL`, `SLM_MEDIUM`, `LLM_LARGE`), and `TaskComplexity` (`DETERMINISTIC`, `EXTRACTION`, `CLASSIFICATION`, `REASONING`, `PLANNING`).
-- Extend `BaseProvider` to declare model capabilities while preserving backward compatibility with `MockProvider` and `OpenRouterProvider`.
-- Reference: `docs/roadmap.md` → Phase 5, Milestone 5.6
+Implement the asynchronous background worker loop that polls the persistent SQLite task queue:
+- Worker loop polling `TaskQueue` for `PENDING` tasks.
+- Task execution coordination with `GrandparentOrchestrator` and `ModelRouter`.
+- Timeout detection and task cancellation handling.
+- Requeueing of stale `IN_PROGRESS` tasks on system startup / crash recovery.
+- Reference: `docs/roadmap.md` → Phase 6, Milestone 6.1
 
 ---
 
@@ -216,12 +251,7 @@ Establish the multi-tier execution mode architecture and model capability taxono
 ```
 Branch:      main
 Remote:      origin/main
-Last commit: 5fa0d06  feat: complete milestone 5.5 sales agent execution
-
-Uncommitted work:
-  MODIFIED  docs/architecture.md
-  MODIFIED  docs/roadmap.md
-  MODIFIED  docs/development_log.md
+Last commit: f20c325  feat: implement dynamic model router and lifecycle leases
 ```
 
 ---
@@ -276,3 +306,4 @@ Resolution: <one-line description>
 | 2026-11-08 | Milestone 5.7: Ollama Local Provider implemented. 484 tests passed (exit code 0). Committed and pushed as `47cbbcf`. |
 | 2026-11-09 | Milestone 5.8: RAM-Aware Model Lifecycle Manager implemented. 515 tests passed (exit code 0). Committed and pushed as `3a627c3`. |
 | 2026-11-29 | Milestone 5.9: Dynamic Model Router implemented (ModelRouter, hardware/mode/health filtering, scoring, atomic leases, fallback handlers). 533 tests passed (exit code 0). |
+| 2026-11-29 | Milestone 5.10: Agent Integration implemented (Grandparent Orchestrator & SalesDomainAgent integrated with ModelRouter, BANT lead reasoning, conversational intent extraction, CLI intake). 542 tests passed (exit code 0). |

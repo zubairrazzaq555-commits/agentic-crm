@@ -6,7 +6,7 @@ and zero cost ($0 ceiling).
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable, Dict, Union
 
 from src.providers.base import (
     BaseProvider,
@@ -16,6 +16,8 @@ from src.providers.base import (
     TaskComplexity,
 )
 from src.providers.exceptions import ProviderError
+
+MockResponseType = Union[str, Callable[[str], str], Dict[str, str], None]
 
 
 class MockProvider(BaseProvider):
@@ -31,7 +33,7 @@ class MockProvider(BaseProvider):
         model_name: str = "mock-model-v1",
         is_paid: bool = False,
         available: bool = True,
-        custom_response: str | None = None,
+        custom_response: MockResponseType = None,
         simulate_failure: bool = False,
         descriptor: ModelDescriptor | None = None,
     ) -> None:
@@ -42,7 +44,7 @@ class MockProvider(BaseProvider):
             model_name: Identifier of the mock model.
             is_paid: Flag indicating paid status (default False).
             available: Whether the provider reports as available.
-            custom_response: Optional fixed string to return upon generation.
+            custom_response: Optional fixed string, callable, or dict mapping keywords to responses.
             simulate_failure: If True, generate() raises ProviderError.
             descriptor: Optional model descriptor override.
         """
@@ -93,7 +95,22 @@ class MockProvider(BaseProvider):
         if self._simulate_failure:
             raise ProviderError("Simulated mock provider failure")
 
-        text = self._custom_response or f"MOCK_RESPONSE: {prompt.strip()}"
+        if callable(self._custom_response):
+            text = self._custom_response(prompt)
+        elif isinstance(self._custom_response, dict):
+            text = None
+            prompt_lower = prompt.lower()
+            for key, val in self._custom_response.items():
+                if key.lower() in prompt_lower:
+                    text = val
+                    break
+            if text is None:
+                text = self._custom_response.get("default", f"MOCK_RESPONSE: {prompt.strip()}")
+        elif self._custom_response is not None:
+            text = self._custom_response
+        else:
+            text = f"MOCK_RESPONSE: {prompt.strip()}"
+
         prompt_tokens = len(prompt.split())
         completion_tokens = len(text.split())
 

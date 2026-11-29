@@ -23,6 +23,9 @@ class OrchestratorState(TypedDict, total=False):
     delegation_result: Optional[Dict[str, Any]]
     error_message: Optional[str]
     step: int
+    model_used: Optional[str]
+    provider_used: Optional[str]
+    routing_decision: Optional[Dict[str, Any]]
 
 
 def create_initial_orchestrator_state(
@@ -49,5 +52,8 @@ def create_initial_orchestrator_state(
         "delegation_result": None,
         "error_message": None,
         "step": 0,
+        "model_used": None,
+        "provider_used": None,
+        "routing_decision": None,
     }
 

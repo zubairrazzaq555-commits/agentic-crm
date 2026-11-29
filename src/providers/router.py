@@ -233,6 +233,16 @@ class ModelRouter:
                 logger.debug("Provider '%s' excluded: lacks structured output support.", name)
                 continue
 
+            # Task complexity support check
+            if descriptor.supported_complexities and requirements.complexity not in descriptor.supported_complexities:
+                logger.debug(
+                    "Provider '%s' excluded: complexity '%s' not in supported complexities %s.",
+                    name,
+                    requirements.complexity,
+                    descriptor.supported_complexities,
+                )
+                continue
+
             # Required capabilities check
             missing_caps = [
                 cap

@@ -5,6 +5,8 @@ Grandparent Orchestrator, determining the appropriate sales subdomain, and
 routing execution to the designated subdomain handler.
 """
 
+import asyncio
+import concurrent.futures
 from typing import Any, Dict, Optional
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
@@ -33,6 +35,7 @@ from src.crm.services import (
     OpportunityService,
 )
 from src.database.connection import DatabaseManager
+from src.providers.router import ModelRouter
 
 
 def create_sales_agent_graph() -> CompiledStateGraph:
@@ -105,10 +108,12 @@ class SalesDomainAgent:
         self,
         graph: Optional[CompiledStateGraph] = None,
         db: Optional[DatabaseManager] = None,
+        router: Optional[ModelRouter] = None,
     ) -> None:
-        """Initialize the SalesDomainAgent with an optional compiled graph and database."""
+        """Initialize the SalesDomainAgent with an optional compiled graph, database, and router."""
         self._graph = graph or create_sales_agent_graph()
         self._db = db
+        self._router = router
 
     @property
     def graph(self) -> CompiledStateGraph:
@@ -119,6 +124,11 @@ class SalesDomainAgent:
     def db(self) -> Optional[DatabaseManager]:
         """Access the database manager if configured."""
         return self._db
+
+    @property
+    def router(self) -> Optional[ModelRouter]:
+        """Access the configured ModelRouter, if any."""
+        return self._router
 
     @property
     def lead_service(self) -> Optional[LeadService]:
@@ -148,13 +158,15 @@ class SalesDomainAgent:
     def _prepare_payload(
         self, input_payload: Optional[Dict[str, Any]]
     ) -> Dict[str, Any]:
-        """Inject database reference into payload if available."""
+        """Inject database reference and router into payload if available."""
         payload = dict(input_payload or {})
         if self._db is not None:
             if "_db" not in payload:
                 payload["_db"] = self._db
             if "db_url" not in payload:
                 payload["db_url"] = self._db.database_url
+        if self._router is not None and "_router" not in payload:
+            payload["_router"] = self._router
         return payload
 
     def execute(
@@ -179,7 +191,23 @@ class SalesDomainAgent:
             task_type=task_type,
             input_payload=payload,
         )
-        return self._graph.invoke(initial_state)
+        try:
+            return self._graph.invoke(initial_state)
+        except TypeError as exc:
+            # LangGraph raises TypeError when invoke() is called on an async node.
+            # Fall back to running ainvoke() in an event loop.
+            if "No synchronous function provided" in str(exc) or "async API" in str(exc):
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    loop = None
+
+                if loop and loop.is_running():
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                        return pool.submit(asyncio.run, self._graph.ainvoke(initial_state)).result()
+                else:
+                    return asyncio.run(self._graph.ainvoke(initial_state))
+            raise
 
     async def aexecute(
         self,

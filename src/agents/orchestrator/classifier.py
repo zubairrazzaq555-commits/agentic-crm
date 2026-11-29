@@ -12,6 +12,8 @@ import re
 from typing import Any, Dict, Optional, Set
 
 from src.agents.orchestrator.state import SUPPORTED_DOMAINS, OrchestratorState
+from src.providers.base import ModelTier, TaskComplexity
+from src.providers.router import ModelRouter, RouteRequest
 
 logger = logging.getLogger("agentic_crm.orchestrator.classifier")
 
@@ -309,23 +311,26 @@ async def llm_classify_domain(provider_manager: Any, task_description: str) -> s
         raise
 
 
-def create_classifier_node(provider_manager: Any) -> Any:
-    """Factory: create an async classifier node with LLM fallback.
+def create_classifier_node(
+    provider_manager: Optional[Any] = None,
+    router: Optional[ModelRouter] = None,
+) -> Any:
+    """Factory: create an async classifier node with Router / LLM fallback.
 
     The returned node function:
     1. Runs the deterministic ``classify_domain_confidence()`` first.
     2. If the deterministic result is confident, returns immediately
        (``classification_method="deterministic"``).
-    3. If the deterministic result is uncertain, calls the LLM for
-       assisted classification via ``provider_manager``.
-    4. If the LLM returns a valid domain, uses it
+    3. If the deterministic result is uncertain, uses ``ModelRouter``
+       (or legacy ``provider_manager``) for assisted classification.
+    4. If the model returns a valid domain, uses it
        (``classification_method="llm"``).
-    5. If the LLM call fails or returns invalid output, falls back to
+    5. If model execution fails or returns invalid output, falls back to
        ``"unknown"`` (``classification_method="fallback"``).
 
     Args:
-        provider_manager: A ``ProviderManager`` instance providing access
-            to registered ``BaseProvider`` implementations.
+        provider_manager: Optional ``ProviderManager`` instance.
+        router: Optional ``ModelRouter`` instance for dynamic model selection.
 
     Returns:
         An async LangGraph node function.
@@ -346,7 +351,7 @@ def create_classifier_node(provider_manager: Any) -> Any:
                 "step": step + 1,
             }
 
-        # Step 2: LLM fallback for ambiguous / uncertain tasks
+        # Step 2: Router / LLM fallback for ambiguous / uncertain tasks
         try:
             parts = [task_type] if task_type else []
             if payload:
@@ -356,26 +361,60 @@ def create_classifier_node(provider_manager: Any) -> Any:
                         parts.append(val.strip())
             task_description = " | ".join(parts) or "unknown task"
 
-            llm_domain = await llm_classify_domain(provider_manager, task_description)
+            active_router: Optional[ModelRouter] = router or payload.get("_router")
+            if active_router is not None:
+                route_req = RouteRequest(
+                    task_type="domain_classification",
+                    complexity=TaskComplexity.CLASSIFICATION,
+                    description=task_description,
+                    preferred_tier=ModelTier.SLM_SMALL,
+                )
+                prompt = CLASSIFICATION_PROMPT.format(task_description=task_description)
+                result = await active_router.route_and_execute(route_req, prompt)
+                llm_domain = _parse_llm_domain(result.text)
+                model_used = result.model
+                provider_used = result.provider_name
+                decision_info = {
+                    "provider": result.provider_name,
+                    "model": result.model,
+                    "target_type": result.metadata.get("target_type", "model"),
+                }
+            elif provider_manager is not None:
+                llm_domain = await llm_classify_domain(provider_manager, task_description)
+                available = provider_manager.get_available_provider()
+                model_used = getattr(available, "model_name", None)
+                provider_used = getattr(available, "name", None)
+                decision_info = None
+            else:
+                llm_domain = "unknown"
+                model_used = None
+                provider_used = None
+                decision_info = None
+
             logger.info(
-                "LLM classification result for task '%s': %s",
+                "Classification result for task '%s': %s (model=%s)",
                 task_type or task_description[:60],
                 llm_domain,
+                model_used,
             )
             return {
                 "classified_domain": llm_domain,
                 "classification_method": "llm",
+                "model_used": model_used,
+                "provider_used": provider_used,
+                "routing_decision": decision_info,
                 "step": step + 1,
             }
         except Exception as exc:
             logger.warning(
-                "LLM classification failed for task '%s': %s — falling back to 'unknown'",
+                "Router/LLM classification failed for task '%s': %s — falling back to 'unknown'",
                 task_type or "N/A",
                 exc,
             )
             return {
                 "classified_domain": "unknown",
                 "classification_method": "fallback",
+                "error_message": f"Classification error: {exc}",
                 "step": step + 1,
             }
 

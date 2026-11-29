@@ -1,7 +1,7 @@
 # Agentic CRM — Development Roadmap
 
-> **Status:** Active — Phases 1, 2 (partial), 3, & 4 complete, Phase 5 (Concrete Providers & Routing) in progress  
-> **Last updated:** 2026-10-31  
+> **Status:** Active — Phases 1, 2 (partial), 3, 4, & 5 complete, Phase 6 (Reliability & Recovery) next  
+> **Last updated:** 2026-11-29  
 > **Approach:** Incremental, MVP-first. Each phase produces tested, working software.
 
 ---
@@ -23,7 +23,7 @@
     - Milestone 4.1: Grandparent Orchestrator Graph ✅
     - Milestone 4.2: Sales Domain Agent Sub-Graph ✅
     - Milestone 4.3: CLI Intake Layer ✅
-  - **Phase 5 — Concrete Providers, CRM Foundation & Routing**:
+  - **Phase 5 — Concrete Providers, CRM Foundation & Routing (COMPLETE ✅)**:
     - Milestone 5.1: OpenRouter Provider ✅
     - Milestone 5.2: LLM-Assisted Orchestrator Classification (OpenRouter) ✅
     - Milestone 5.3: Complete CRM Agent Hierarchy Design ✅
@@ -33,14 +33,14 @@
     - Milestone 5.7: Local Provider Implementation (Ollama) ✅
     - Milestone 5.8: RAM-Aware Memory Lifecycle Manager ✅
     - Milestone 5.9: Intelligent Task-to-Model Router (`ModelRouter`) ✅
+    - Milestone 5.10: First CRM Agent Integration with Dynamic Model Routing ✅
 - **CURRENT**:
-  - Phase 5 in progress. Milestone 5.9 (Intelligent Task-to-Model Router) complete.
+  - Phase 5 complete. Moving to Phase 6 (Reliability & Recovery).
 - **NEXT**:
-  - **Phase 5 — Concrete Providers, CRM Foundation & Routing**:
-    - Milestone 5.10: First CRM Agent Integration with Dynamic Model Routing (NEXT)
+  - **Phase 6 — Reliability & Recovery**:
+    - Milestone 6.1: Worker Loop & Recovery (NEXT)
 - **FUTURE (Re-sequenced)**:
-  - **Phase 6 — Reliability & Recovery**: Worker loop, crash recovery, idempotency, audit logging
-  - **Phase 7 — First CRM Feature**: Leads CRUD, rule-based scoring, Sales Agent integration
+  - **Phase 7 — Marketing & Customer Service Domain Foundations**: Multi-channel campaigns, tickets, SLAs
   - **Phase 8 — API & Scheduling**: FastAPI REST layer, APScheduler
 
 ---
@@ -65,14 +65,14 @@ gantt
     section Phase 4 — Agent Hierarchy (DONE)
     Orchestrator, Sales Agent, CLI  :done, p4, 2026-10-31, 2026-10-31
 
-    section Phase 5 — Providers & Routing (IN PROGRESS)
-    OpenRouter, LLM Fallback, Design:active, p5, 2026-10-31, 5d
+    section Phase 5 — Providers & Routing (DONE)
+    OpenRouter, Router, Agent Int   :done, p5, 2026-10-31, 2026-11-29
 
-    section Phase 6 — Reliability
-    Worker, Idempotency, Audit      :p6, after p5, 5d
+    section Phase 6 — Reliability (NEXT)
+    Worker, Idempotency, Audit      :active, p6, 2026-11-29, 5d
 
-    section Phase 7 — CRM Leads
-    Leads CRUD, Scoring, Integration:p7, after p6, 5d
+    section Phase 7 — Domains
+    Marketing & Service Foundations :p7, after p6, 5d
 
     section Phase 8 — API & Scheduling
     FastAPI & APScheduler           :p8, after p7, 5d
@@ -268,23 +268,23 @@ gantt
 | **Dependencies** | Milestone 5.7 |
 | **Status** | **COMPLETED** |
 
-### Milestone 5.9 — Intelligent Task-to-Model Router (`ModelRouter`)
+### Milestone 5.9 — Intelligent Task-to-Model Router (`ModelRouter`) ✅
 | Item | Detail |
 |---|---|
-| **Work** | Implement `ModelRouter` as an independent routing service called by agents. Routing decision ladder: 1) Deterministic Python tools always first ($0 cost, 0 RAM); 2) Evaluate `TaskComplexity`; 3) Filter available providers by user `ExecutionMode` (`LOCAL`, `CLOUD`, `HYBRID`); 4) Select lowest-cost capable model (preferring 1B-3B SLMs for extraction/classification); 5) Enforce fallback rules: In `HYBRID` mode, fallback to free cloud API *only* if `allow_cloud_fallback=True`; in `LOCAL` mode, never call cloud APIs; never call paid APIs. |
-| **Acceptance** | Router selects optimal execution method per task complexity and user mode; deterministic tasks bypass models; fallback strictly adheres to mode constraints; paid providers rejected. |
-| **Tests** | `tests/test_model_router.py` — mode-aware routing, task-complexity matching, cloud fallback opt-in enforcement, offline local degradation, paid rejection. |
+| **Work** | Implement `ModelRouter` as an independent routing service called by agents. Routing decision ladder: 1) Deterministic Python tools always first ($0 cost, 0 RAM); 2) Evaluate `TaskComplexity`; 3) Filter available providers by user `ExecutionMode` (`LOCAL`, `CLOUD`, `HYBRID`); 4) Select lowest-cost capable model (preferring 1B-3B SLMs for extraction/classification); 5) Enforce fallback rules: In `HYBRID` mode, fallback to free cloud API *only* if `allow_cloud_fallback=True`; in `LOCAL` mode, never call cloud APIs; never call paid APIs; 6) Atomic inference lease acquisition with reference counting. |
+| **Acceptance** | Router selects optimal execution method per task complexity and user mode; deterministic tasks bypass models; fallback strictly adheres to mode constraints; paid providers rejected; active leases prevent premature unloading. |
+| **Tests** | `tests/test_model_router.py` — mode-aware routing, task-complexity matching, cloud fallback opt-in enforcement, offline local degradation, paid rejection, atomic inference leases (18 tests). |
 | **Dependencies** | Milestones 5.6–5.8 |
-| **Status** | **PLANNED** |
+| **Status** | **COMPLETED** |
 
-### Milestone 5.10 — First CRM Agent Integration with Dynamic Model Routing
+### Milestone 5.10 — First CRM Agent Integration with Dynamic Model Routing ✅
 | Item | Detail |
 |---|---|
-| **Work** | Connect the existing agent hierarchy to `ModelRouter`: 1) `GrandparentOrchestrator` routes ambiguous domain classification through `ModelRouter` instead of directly calling `ProviderManager.get_available_provider()`; 2) `SalesDomainAgent` utilizes `ModelRouter` for unstructured / conversational parameter extraction fallback when deterministic regex parsing is insufficient; 3) Full verification across pure `LOCAL`, pure `CLOUD`, and `HYBRID` modes. |
-| **Acceptance** | Ambiguous orchestrator tasks and conversational sales prompts successfully leverage routed models across all 3 modes; local-only runs with zero internet; full end-to-end task execution against SQLite. |
-| **Tests** | `tests/test_agent_model_routing.py` — end-to-end orchestrator and sales execution across LOCAL, CLOUD, and HYBRID configurations with mock providers; zero regression on existing 441 tests. |
+| **Work** | Connect the existing agent hierarchy to `ModelRouter`: 1) `GrandparentOrchestrator` routes ambiguous domain classification through `ModelRouter` instead of directly calling `ProviderManager.get_available_provider()`; 2) `SalesDomainAgent` utilizes `ModelRouter` for unstructured / conversational parameter extraction fallback, BANT lead qualification reasoning, and general sales analysis when deterministic regex parsing is insufficient; 3) CLI intake layer integrates `ModelRouter` and reports routing metadata; 4) Full verification across pure `LOCAL`, pure `CLOUD`, and `HYBRID` modes. |
+| **Acceptance** | Ambiguous orchestrator tasks and conversational sales prompts successfully leverage routed models across all 3 modes; local-only runs with zero internet; full end-to-end task execution against SQLite; deterministic tools remain primary. |
+| **Tests** | `tests/test_agent_integration.py` — end-to-end orchestrator and sales execution across LOCAL, CLOUD, and HYBRID configurations with mock providers; BANT reasoning; conversational intent extraction; CLI integration (9 tests, 542 total passing). |
 | **Dependencies** | Milestone 5.9, Milestone 5.5 |
-| **Status** | **PLANNED** |
+| **Status** | **COMPLETED** |
 
 ---
 

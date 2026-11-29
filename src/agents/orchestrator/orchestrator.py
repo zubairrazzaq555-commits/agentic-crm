@@ -30,14 +30,16 @@ from src.agents.orchestrator.state import (
     OrchestratorState,
     create_initial_orchestrator_state,
 )
+from src.providers.router import ModelRouter
 
 
 def create_orchestrator_graph(
     provider_manager: Optional[Any] = None,
+    router: Optional[ModelRouter] = None,
 ) -> CompiledStateGraph:
     r"""Construct, connect, and compile the Grandparent Orchestrator LangGraph.
 
-    When *provider_manager* is supplied, the classifier node gains an optional
+    When *router* or *provider_manager* is supplied, the classifier node gains an optional
     LLM-assisted classification fallback for ambiguous tasks. When omitted
     (the default), classification is purely deterministic.
 
@@ -60,15 +62,16 @@ def create_orchestrator_graph(
     Args:
         provider_manager: Optional ProviderManager instance enabling
             LLM-assisted classification when deterministic classifier is uncertain.
+        router: Optional ModelRouter instance enabling dynamic model routing.
 
     Returns:
         CompiledStateGraph ready for synchronous or asynchronous invocation.
     """
     builder = StateGraph(OrchestratorState)
 
-    # Register classification node (deterministic or LLM-assisted)
-    if provider_manager is not None:
-        builder.add_node("classifier", create_classifier_node(provider_manager))
+    # Register classification node (deterministic or Router/LLM-assisted)
+    if router is not None or provider_manager is not None:
+        builder.add_node("classifier", create_classifier_node(provider_manager=provider_manager, router=router))
     else:
         builder.add_node("classifier", classifier_node)
 
@@ -112,6 +115,7 @@ class GrandparentOrchestrator:
         self,
         graph: Optional[CompiledStateGraph] = None,
         provider_manager: Optional[Any] = None,
+        router: Optional[ModelRouter] = None,
     ) -> None:
         """Initialize the orchestrator with an optional precompiled graph.
 
@@ -119,9 +123,15 @@ class GrandparentOrchestrator:
             graph: Optional pre-compiled LangGraph. If omitted, creates a new one.
             provider_manager: Optional ProviderManager instance enabling
                 LLM-assisted classification when deterministic classifier is uncertain.
+            router: Optional ModelRouter instance enabling dynamic, hardware-aware
+                model selection across all execution stages.
         """
-        self._provider_manager = provider_manager
-        self._graph = graph or create_orchestrator_graph(provider_manager=provider_manager)
+        self._router = router
+        self._provider_manager = provider_manager or (router.provider_manager if router else None)
+        self._graph = graph or create_orchestrator_graph(
+            provider_manager=self._provider_manager,
+            router=self._router,
+        )
 
     @property
     def graph(self) -> CompiledStateGraph:
@@ -132,6 +142,20 @@ class GrandparentOrchestrator:
     def provider_manager(self) -> Optional[Any]:
         """Access the configured ProviderManager, if any."""
         return self._provider_manager
+
+    @property
+    def router(self) -> Optional[ModelRouter]:
+        """Access the configured ModelRouter, if any."""
+        return self._router
+
+    def _prepare_payload(self, input_payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """Inject shared router and provider manager into input payload."""
+        payload = dict(input_payload or {})
+        if self._router is not None and "_router" not in payload:
+            payload["_router"] = self._router
+        if self._provider_manager is not None and "_provider_manager" not in payload:
+            payload["_provider_manager"] = self._provider_manager
+        return payload
 
     def execute(
         self,
@@ -149,10 +173,11 @@ class GrandparentOrchestrator:
         Returns:
             Final OrchestratorState after graph execution.
         """
+        payload = self._prepare_payload(input_payload)
         initial_state = create_initial_orchestrator_state(
             task_id=task_id,
             task_type=task_type,
-            input_payload=input_payload,
+            input_payload=payload,
         )
         try:
             return self._graph.invoke(initial_state)
@@ -188,9 +213,10 @@ class GrandparentOrchestrator:
         Returns:
             Final OrchestratorState after asynchronous graph execution.
         """
+        payload = self._prepare_payload(input_payload)
         initial_state = create_initial_orchestrator_state(
             task_id=task_id,
             task_type=task_type,
-            input_payload=input_payload,
+            input_payload=payload,
         )
         return await self._graph.ainvoke(initial_state)

@@ -38,7 +38,8 @@ def sales_handler_node(
     step = state.get("step", 0)
     input_payload = state.get("input_payload") or {}
     db = input_payload.get("_db")
-    agent = sales_agent or SalesDomainAgent(db=db)
+    router = input_payload.get("_router")
+    agent = sales_agent or SalesDomainAgent(db=db, router=router)
     sales_result = agent.execute(
         task_id=state.get("task_id", ""),
         task_type=state.get("task_type", ""),
@@ -52,9 +53,13 @@ def sales_handler_node(
         details="Task successfully delegated to Sales Agent.",
     )
     delegation["sales_agent_result"] = sales_result
+
     return {
         "execution_status": "SUCCESS",
         "delegation_result": delegation,
+        "model_used": sales_result.get("model_used") or state.get("model_used"),
+        "provider_used": sales_result.get("provider_used") or state.get("provider_used"),
+        "routing_decision": sales_result.get("routing_decision") or state.get("routing_decision"),
         "step": step + 1,
     }
 

@@ -15,6 +15,7 @@ from src.core.task import (
     update_task_status,
 )
 from src.database.connection import DatabaseManager
+from src.providers.router import ModelRouter
 
 
 def _sanitize_for_serialization(data: Any) -> Any:
@@ -40,6 +41,7 @@ async def submit_task(
     domain: Optional[str] = None,
     db: Optional[DatabaseManager] = None,
     orchestrator: Optional[GrandparentOrchestrator] = None,
+    router: Optional[ModelRouter] = None,
 ) -> Dict[str, Any]:
     """Submit a task into the Agentic CRM pipeline and await its execution.
 
@@ -58,6 +60,7 @@ async def submit_task(
         domain: Optional domain hint (e.g. 'sales').
         db: DatabaseManager instance. If omitted, uses default settings DB.
         orchestrator: GrandparentOrchestrator instance. If omitted, creates one.
+        router: Optional ModelRouter instance for intelligent model routing.
 
     Returns:
         Structured dictionary summarizing task execution and routing results.
@@ -75,7 +78,7 @@ async def submit_task(
         await db.init_db()
         owns_db = True
 
-    orch = orchestrator or GrandparentOrchestrator()
+    orch = orchestrator or GrandparentOrchestrator(router=router)
 
     try:
         # 1. Enqueue task in persistent queue (PENDING)
@@ -94,6 +97,10 @@ async def submit_task(
         runtime_payload = dict(task_payload)
         runtime_payload["_db"] = db
         runtime_payload["db_url"] = db.database_url
+        effective_router = router or getattr(orch, "router", None)
+        if effective_router is not None and "_router" not in runtime_payload:
+            runtime_payload["_router"] = effective_router
+
         orch_state = await orch.aexecute(
             task_id=task_id,
             task_type=effective_task_type,
@@ -180,6 +187,11 @@ def format_task_output(summary: Dict[str, Any], as_json: bool = False) -> str:
         f"Classified Domain: {domain}",
         f"Delegation:        {delegation_status} ({handler})",
     ]
+
+    model_used = summary.get("orchestrator_state", {}).get("model_used")
+    provider_used = summary.get("orchestrator_state", {}).get("provider_used")
+    if model_used:
+        lines.append(f"Model Used:        {model_used} ({provider_used or 'local'})")
 
     # Include nested Sales Agent details if present
     sales_result = delegation.get("sales_agent_result")
