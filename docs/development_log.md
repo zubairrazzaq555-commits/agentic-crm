@@ -53,12 +53,12 @@ PROGRESS
 │   ├── 5.9 Task-to-Model Router      ✅  (ModelRouter, hardware/mode/health filtering, scoring, atomic leases)
 │   └── 5.10 CRM Agent Routing        ✅  (Grandparent Orchestrator & SalesDomainAgent integration with ModelRouter)
 │
-├── Phase 6 — Reliability & Recovery  ⏳  (NEXT: Worker, Idempotency, Audit)
+├── Phase 6 — Reliability & Recovery  ⏳  (Milestone 6.1 complete ✅; NEXT: Milestone 6.2 Idempotency)
 ├── Phase 7 — First CRM Feature       ⏳  (Leads CRUD, Scoring, Integration)
 └── Phase 8 — API & Scheduling        ⏳  (FastAPI, APScheduler)
 ```
 
-**Last verified test count:** 542 tests passed (exit code 0)
+**Last verified test count:** 551 tests passed (exit code 0)
 
 ---
 
@@ -86,12 +86,36 @@ PROGRESS
 | 5.8 RAM-Aware Memory Lifecycle Manager | ModelLifecycleManager governing local SLM load/unload in RAM/VRAM. HardwareProfile enum (AUTO, 8gb, 16gb) in Settings, standard-library total system RAM detection, approximate memory budget safety ceilings (≤2.2GB for 8GB profile, ≤5.5GB for 16GB profile), sequential single-model residency locks, Ollama unload via keep_alive: 0, robust eviction/load failure recovery | `src/config.py`, `src/providers/lifecycle.py`, `src/providers/ollama.py`, `src/providers/__init__.py` | `tests/test_memory_lifecycle.py` (31 new tests, 515 total passing) |
 | 5.9 Task-to-Model Router | Dynamic ModelRouter service: RouteRequest, RouteDecision, CandidateModel, hardware profile/RAM filtering, execution mode enforcement (LOCAL, CLOUD, HYBRID), paid API rejection, task complexity matching, candidate scoring ladder, atomic inference lease acquisition with reference counting in ModelLifecycleManager | `src/providers/router.py`, `src/providers/lifecycle.py`, `src/providers/mock_provider.py`, `src/providers/__init__.py` | `tests/test_model_router.py` (18 tests, 533 total passing) |
 | 5.10 CRM Agent Integration | Integrated Grandparent Orchestrator & SalesDomainAgent with ModelRouter: dynamic multi-provider model selection without hardcoding, conversational intent extraction fallback across subdomains, BANT lead qualification reasoning, general sales analysis routing, CLI intake routing metadata display, zero offline regression | `src/agents/orchestrator/`, `src/agents/sales/`, `src/cli/intake.py`, `src/agents/__init__.py`, `src/providers/router.py` | `tests/test_agent_integration.py` (9 tests, 542 total passing) |
+| 6.1 Background Worker Loop & Recovery | Autonomous Worker service polling SQLite queue, atomic task claiming via compare-and-swap, execution timeout enforcement (asyncio.wait_for), retry state transitions with incrementing retry counter, startup crash recovery for stale/abandoned RUNNING tasks, graceful shutdown | `src/core/worker.py`, `src/core/task.py`, `src/core/__init__.py`, `src/config.py` | `tests/test_worker.py` (9 new tests, 551 total passing) |
 
 ---
 
 ## Current
 
-**Active milestone:** Milestone 5.10 complete (542 passing tests). Ready for Phase 6 (Reliability & Recovery) — Milestone 6.1 (Worker Loop & Recovery).
+**Active milestone:** Milestone 6.1 complete (551 passing tests). Ready for Milestone 6.2 — Idempotency Service & CRM Action Deduplication.
+
+**Milestone 6.1 Status:** COMPLETE
+- Implemented `Worker` background service in `src/core/worker.py`:
+  - Autonomous async polling loop checking SQLite queue at configurable intervals (`worker_poll_interval`).
+  - Atomic task claim semantics (`claim_next_task`) using optimistic concurrency compare-and-swap on `status='pending'`.
+  - Task execution coordination through `GrandparentOrchestrator` and `ModelRouter`.
+  - Task execution timeout enforcement (`asyncio.wait_for`) with configurable ceiling (`worker_task_timeout`).
+  - Retries with incrementing `retry_count` and max retry limit (`worker_max_retries`).
+  - Safe startup crash recovery (`recover_stale_tasks`) to requeue abandoned `RUNNING` tasks or fail them if retries are exhausted.
+  - Graceful cancellation and shutdown via `asyncio.Event` without corrupting active tasks.
+- Enhanced `src/core/task.py`:
+  - Updated `TaskStatus` and `_VALID_TRANSITIONS` to support `RUNNING -> PENDING` and `RETRYING` transitions.
+  - Added atomic `claim_next_task(db, worker_id)`.
+  - Added `retry_task(db, task_id, error, max_retries)`.
+  - Added `recover_stale_tasks(db, stale_threshold_seconds, max_retries)`.
+- Configured worker settings in `src/config.py`:
+  - `worker_poll_interval` (default: 1.0s)
+  - `worker_task_timeout` (default: 60.0s)
+  - `worker_max_retries` (default: 3)
+  - `worker_retry_backoff_base` (default: 1.0s)
+  - `worker_stale_task_threshold` (default: 300.0s)
+- Added comprehensive unit and integration tests in `tests/test_worker.py` (9 tests).
+- Verified full test suite: 551/551 passed (0 failures, 1 pre-existing warning).
 
 **Milestone 5.10 Status:** COMPLETE
 - Integrated `GrandparentOrchestrator` with `ModelRouter`:
@@ -235,14 +259,14 @@ None currently.
 
 ## Next Step
 
-**Phase 6 — Reliability & Recovery: Milestone 6.1 — Worker Loop & Recovery**
+**Phase 6 — Reliability & Recovery: Milestone 6.2 — Idempotency Service & CRM Action Deduplication**
 
-Implement the asynchronous background worker loop that polls the persistent SQLite task queue:
-- Worker loop polling `TaskQueue` for `PENDING` tasks.
-- Task execution coordination with `GrandparentOrchestrator` and `ModelRouter`.
-- Timeout detection and task cancellation handling.
-- Requeueing of stale `IN_PROGRESS` tasks on system startup / crash recovery.
-- Reference: `docs/roadmap.md` → Phase 6, Milestone 6.1
+Implement task and action-level idempotency to prevent duplicate operations and records:
+- Define `idempotency_records` table in SQLite schema.
+- Implement `IdempotencyManager` / `IdempotencyService`.
+- Graceful duplicate task intake handling in `enqueue_task`.
+- Action-level deduplication wrappers for side-effecting CRM tools (leads, accounts, deals).
+- Reference: `docs/roadmap.md` → Phase 6, Milestone 6.2
 
 ---
 
@@ -251,7 +275,7 @@ Implement the asynchronous background worker loop that polls the persistent SQLi
 ```
 Branch:      main
 Remote:      origin/main
-Last commit: f20c325  feat: implement dynamic model router and lifecycle leases
+Last commit: fc5ceee  feat: integrate model router with orchestrator and sales agents
 ```
 
 ---
@@ -307,3 +331,4 @@ Resolution: <one-line description>
 | 2026-11-09 | Milestone 5.8: RAM-Aware Model Lifecycle Manager implemented. 515 tests passed (exit code 0). Committed and pushed as `3a627c3`. |
 | 2026-11-29 | Milestone 5.9: Dynamic Model Router implemented (ModelRouter, hardware/mode/health filtering, scoring, atomic leases, fallback handlers). 533 tests passed (exit code 0). |
 | 2026-11-29 | Milestone 5.10: Agent Integration implemented (Grandparent Orchestrator & SalesDomainAgent integrated with ModelRouter, BANT lead reasoning, conversational intent extraction, CLI intake). 542 tests passed (exit code 0). |
+| 2026-11-29 | Milestone 6.1: Background Worker Loop, Timeouts & Crash Recovery implemented (Worker, atomic task claiming, timeout guards, retry state machine, stale task recovery). 551 tests passed (exit code 0). |

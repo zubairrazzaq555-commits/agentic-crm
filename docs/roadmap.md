@@ -34,11 +34,14 @@
     - Milestone 5.8: RAM-Aware Memory Lifecycle Manager ✅
     - Milestone 5.9: Intelligent Task-to-Model Router (`ModelRouter`) ✅
     - Milestone 5.10: First CRM Agent Integration with Dynamic Model Routing ✅
+  - **Phase 6 — Reliability & Recovery**:
+    - Milestone 6.1: Background Worker Loop, Timeouts & Crash Recovery ✅
 - **CURRENT**:
-  - Phase 5 complete. Moving to Phase 6 (Reliability & Recovery).
+  - Milestone 6.1 complete. Moving to Milestone 6.2 (Idempotency Service & CRM Action Deduplication).
 - **NEXT**:
   - **Phase 6 — Reliability & Recovery**:
-    - Milestone 6.1: Worker Loop & Recovery (NEXT)
+    - Milestone 6.2: Idempotency Service & CRM Action Deduplication (NEXT)
+    - Milestone 6.3: Structured Audit Logging & Traceability
 - **FUTURE (Re-sequenced)**:
   - **Phase 7 — Marketing & Customer Service Domain Foundations**: Multi-channel campaigns, tickets, SLAs
   - **Phase 8 — API & Scheduling**: FastAPI REST layer, APScheduler
@@ -292,13 +295,14 @@ gantt
 
 **Goal:** The system can survive crashes, retries, and provider outages without data loss or duplicate actions.
 
-### Milestone 6.1 — Worker Loop & Recovery
+### Milestone 6.1 — Background Worker Loop, Timeouts & Crash Recovery ✅
 | Item | Detail |
 |---|---|
-| **Work** | Async worker loop that polls the task queue, processes tasks via orchestrator, handles timeouts, requeues stale `IN_PROGRESS` tasks on startup |
-| **Acceptance** | Worker processes queued tasks; simulated crash → restart → stale tasks are requeued and reprocessed |
-| **Tests** | `test_worker.py` — processing, timeout, restart recovery |
-| **Dependencies** | Milestone 4.3 |
+| **Work** | Autonomous async `Worker` service polling the persistent SQLite queue, atomic task claiming via compare-and-swap, task execution timeout enforcement (`asyncio.wait_for`), retry state machine with incrementing retry counter, startup recovery of stale/abandoned `RUNNING` tasks, and graceful shutdown without task loss. |
+| **Acceptance** | Worker processes queued tasks; hanging tasks time out and are retried; abandoned tasks after crash/restart are recovered on startup; max retry limit enforces permanent failure; concurrent workers never double-claim tasks. |
+| **Tests** | `tests/test_worker.py` — atomic claiming, concurrency race prevention, CRM task execution, timeouts, retry limits, stale recovery, background loop & stop (9 tests). |
+| **Dependencies** | Milestone 4.3, Milestone 5.10 |
+| **Status** | **COMPLETED** |
 
 ### Milestone 6.2 — Idempotency & Deduplication
 | Item | Detail |

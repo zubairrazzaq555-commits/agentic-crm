@@ -56,18 +56,17 @@ class TaskStatus(str, Enum):
     Task lifecycle states.
 
     Supported transitions:
-        PENDING  → RUNNING
-        RUNNING  → COMPLETED
-        RUNNING  → FAILED
-        PENDING  → CANCELLED
-        RUNNING  → CANCELLED
-
-    These are the transitions enforced in this milestone.
-    Future milestones may add retry-related transitions.
+        PENDING   → RUNNING | CANCELLED
+        RUNNING   → COMPLETED | FAILED | CANCELLED | PENDING | RETRYING
+        RETRYING  → PENDING | RUNNING | FAILED | CANCELLED
+        COMPLETED → (terminal)
+        FAILED    → PENDING (requeue/retry)
+        CANCELLED → (terminal)
     """
 
     PENDING = "pending"
     RUNNING = "running"
+    RETRYING = "retrying"
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
@@ -76,9 +75,21 @@ class TaskStatus(str, Enum):
 # Valid state transitions enforced by update_task_status().
 _VALID_TRANSITIONS: dict[TaskStatus, set[TaskStatus]] = {
     TaskStatus.PENDING: {TaskStatus.RUNNING, TaskStatus.CANCELLED},
-    TaskStatus.RUNNING: {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED},
+    TaskStatus.RUNNING: {
+        TaskStatus.COMPLETED,
+        TaskStatus.FAILED,
+        TaskStatus.CANCELLED,
+        TaskStatus.PENDING,
+        TaskStatus.RETRYING,
+    },
+    TaskStatus.RETRYING: {
+        TaskStatus.PENDING,
+        TaskStatus.RUNNING,
+        TaskStatus.FAILED,
+        TaskStatus.CANCELLED,
+    },
     TaskStatus.COMPLETED: set(),
-    TaskStatus.FAILED: set(),
+    TaskStatus.FAILED: {TaskStatus.PENDING},
     TaskStatus.CANCELLED: set(),
 }
 
@@ -258,6 +269,7 @@ async def update_task_status(
     new_status: TaskStatus,
     *,
     result: Any = None,
+    retry_count: int | None = None,
 ) -> None:
     """
     Transition a task to a new status.
@@ -272,6 +284,7 @@ async def update_task_status(
         new_status: The target status.
         result: Optional JSON-compatible result data (typically set on
                 COMPLETED or FAILED).
+        retry_count: Optional updated retry counter.
 
     Raises:
         ValueError: If the task does not exist or the transition is invalid.
@@ -293,11 +306,18 @@ async def update_task_status(
         "updated_at": now,
     }
 
+    if retry_count is not None:
+        values["retry_count"] = retry_count
+
     if result is not None:
         values["result"] = _serialize_payload(result)
 
     if new_status == TaskStatus.RUNNING:
         values["started_at"] = now
+
+    if new_status == TaskStatus.PENDING:
+        values["started_at"] = None
+        values["completed_at"] = None
 
     if new_status in (TaskStatus.COMPLETED, TaskStatus.FAILED):
         values["completed_at"] = now
@@ -307,6 +327,172 @@ async def update_task_status(
             update(tasks_table).where(tasks_table.c.id == task_id).values(**values)
         )
         await conn.commit()
+
+
+async def claim_next_task(
+    db: DatabaseManager,
+    *,
+    worker_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Atomically claim the next eligible PENDING task and transition it to RUNNING.
+
+    Uses an optimistic compare-and-swap so concurrent workers never execute
+    the same task.
+
+    Ordering:
+        1. Higher priority first.
+        2. Earlier created_at first (FIFO within the same priority).
+
+    Args:
+        db: Initialized DatabaseManager instance.
+        worker_id: Optional worker identifier for tracking.
+
+    Returns:
+        The claimed task dictionary (status='running'), or None if queue is empty.
+    """
+    now = _utcnow()
+    async with db.connection() as conn:
+        query = (
+            select(tasks_table.c.id)
+            .where(tasks_table.c.status == TaskStatus.PENDING.value)
+            .order_by(tasks_table.c.priority.desc(), tasks_table.c.created_at.asc())
+            .limit(1)
+        )
+        res = await conn.execute(query)
+        candidate_id = res.scalar_one_or_none()
+        if candidate_id is None:
+            return None
+
+        upd = (
+            update(tasks_table)
+            .where(tasks_table.c.id == candidate_id)
+            .where(tasks_table.c.status == TaskStatus.PENDING.value)
+            .values(
+                status=TaskStatus.RUNNING.value,
+                started_at=now,
+                updated_at=now,
+            )
+        )
+        upd_res = await conn.execute(upd)
+        await conn.commit()
+
+        if upd_res.rowcount == 0:
+            return None
+
+    return await get_task(db, candidate_id)
+
+
+async def retry_task(
+    db: DatabaseManager,
+    task_id: str,
+    *,
+    error: Any = None,
+    max_retries: int = 3,
+) -> dict[str, Any]:
+    """Retry a task by incrementing retry_count and moving to PENDING or FAILED.
+
+    If task.retry_count < max_retries:
+        Transitions RUNNING -> PENDING with incremented retry_count.
+    If task.retry_count >= max_retries:
+        Transitions RUNNING -> FAILED with final error details.
+
+    Args:
+        db: Initialized DatabaseManager.
+        task_id: Unique task identifier.
+        error: Optional error description or exception details.
+        max_retries: Maximum number of retries before permanent failure.
+
+    Returns:
+        Updated task dictionary.
+    """
+    task = await get_task(db, task_id)
+    if task is None:
+        raise ValueError(f"Task not found: {task_id}")
+
+    curr_retries = task.get("retry_count", 0) or 0
+    if curr_retries < max_retries:
+        err_info = {"last_error": str(error), "retries_attempted": curr_retries + 1}
+        await update_task_status(
+            db,
+            task_id,
+            TaskStatus.PENDING,
+            result=err_info,
+            retry_count=curr_retries + 1,
+        )
+    else:
+        err_info = {"error": f"Max retries ({max_retries}) exceeded: {error}"}
+        await update_task_status(
+            db,
+            task_id,
+            TaskStatus.FAILED,
+            result=err_info,
+        )
+
+    updated = await get_task(db, task_id)
+    assert updated is not None
+    return updated
+
+
+async def recover_stale_tasks(
+    db: DatabaseManager,
+    *,
+    stale_threshold_seconds: float = 300.0,
+    max_retries: int = 3,
+) -> list[dict[str, Any]]:
+    """Recover stale/abandoned RUNNING tasks (e.g. after worker crash or shutdown).
+
+    Tasks exceeding stale_threshold_seconds are inspected:
+    - If retry_count < max_retries: requeued to PENDING with retry_count incremented.
+    - If retry_count >= max_retries: marked as FAILED.
+
+    Args:
+        db: Initialized DatabaseManager.
+        stale_threshold_seconds: Age in seconds after which a RUNNING task is considered stale.
+        max_retries: Maximum retry ceiling.
+
+    Returns:
+        List of recovered task dictionaries.
+    """
+    now = _utcnow()
+    async with db.connection() as conn:
+        res = await conn.execute(
+            select(tasks_table).where(tasks_table.c.status == TaskStatus.RUNNING.value)
+        )
+        running_tasks = res.mappings().all()
+
+    recovered: list[dict[str, Any]] = []
+    for r in running_tasks:
+        task_id = r["id"]
+        started_at = r["started_at"] or r["updated_at"]
+        if started_at is not None:
+            if started_at.tzinfo is None:
+                started_at = started_at.replace(tzinfo=timezone.utc)
+            elapsed = (now - started_at).total_seconds()
+        else:
+            elapsed = stale_threshold_seconds + 1.0
+
+        if elapsed >= stale_threshold_seconds:
+            curr_retries = r["retry_count"] or 0
+            if curr_retries < max_retries:
+                await update_task_status(
+                    db,
+                    task_id,
+                    TaskStatus.PENDING,
+                    result={"recovered_from": "stale_running", "elapsed_seconds": elapsed},
+                    retry_count=curr_retries + 1,
+                )
+            else:
+                await update_task_status(
+                    db,
+                    task_id,
+                    TaskStatus.FAILED,
+                    result={"error": f"Task exceeded max retries ({max_retries}) after crash/timeout."},
+                )
+            recovered_task = await get_task(db, task_id)
+            if recovered_task:
+                recovered.append(recovered_task)
+
+    return recovered
 
 
 async def list_tasks(

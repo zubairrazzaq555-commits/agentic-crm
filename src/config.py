@@ -272,6 +272,47 @@ class Settings(BaseSettings):
         alias="AGENTIC_CRM_MODEL_KEEP_ALIVE",
     )
 
+    # -- Background worker & reliability -----------------------------------
+    worker_poll_interval: float = Field(
+        default=1.0,
+        ge=0.05,
+        le=60.0,
+        description="Interval in seconds between task queue polling attempts.",
+        alias="AGENTIC_CRM_WORKER_POLL_INTERVAL",
+    )
+
+    worker_task_timeout: float = Field(
+        default=60.0,
+        ge=1.0,
+        le=3600.0,
+        description="Maximum execution duration in seconds for a single task.",
+        alias="AGENTIC_CRM_WORKER_TASK_TIMEOUT",
+    )
+
+    worker_max_retries: int = Field(
+        default=3,
+        ge=0,
+        le=10,
+        description="Maximum number of retries before permanently marking a task as FAILED.",
+        alias="AGENTIC_CRM_WORKER_MAX_RETRIES",
+    )
+
+    worker_retry_backoff_base: float = Field(
+        default=1.0,
+        ge=0.0,
+        le=60.0,
+        description="Base backoff multiplier in seconds for task retries.",
+        alias="AGENTIC_CRM_WORKER_RETRY_BACKOFF_BASE",
+    )
+
+    worker_stale_task_threshold: float = Field(
+        default=300.0,
+        ge=5.0,
+        le=86400.0,
+        description="Threshold in seconds after which a RUNNING task is considered stale/abandoned.",
+        alias="AGENTIC_CRM_WORKER_STALE_TASK_THRESHOLD",
+    )
+
     # -- Validators ---------------------------------------------------------
     @field_validator("ram_profile", mode="before")
     @classmethod
@@ -439,6 +480,11 @@ class Settings(BaseSettings):
             "resolved_ram_profile": self.resolved_ram_profile.value,
             "model_ram_budget_mb": str(self.model_ram_budget_mb),
             "model_keep_alive": self.model_keep_alive,
+            "worker_poll_interval": str(self.worker_poll_interval),
+            "worker_task_timeout": str(self.worker_task_timeout),
+            "worker_max_retries": str(self.worker_max_retries),
+            "worker_retry_backoff_base": str(self.worker_retry_backoff_base),
+            "worker_stale_task_threshold": str(self.worker_stale_task_threshold),
             "available_providers": ", ".join(self.get_available_providers()),
         }
 
