@@ -29,9 +29,19 @@ from src.providers.manager import ProviderManager
 from src.providers.mock_provider import MockProvider
 from src.providers.ollama import OllamaProvider
 from src.providers.openrouter import OpenRouterProvider
+from src.providers.router import (
+    CandidateModel,
+    ModelRouter,
+    NoEligibleProviderError,
+    RouteDecision,
+    RouteExecutionError,
+    RouteRequest,
+    RouteTargetType,
+)
 
 __all__ = [
     "BaseProvider",
+    "CandidateModel",
     "CircuitBreaker",
     "CircuitState",
     "HardwareProfile",
@@ -42,7 +52,9 @@ __all__ = [
     "ModelLifecycleError",
     "ModelLifecycleManager",
     "ModelLoadState",
+    "ModelRouter",
     "ModelTier",
+    "NoEligibleProviderError",
     "OllamaProvider",
     "OpenRouterProvider",
     "PaidProviderError",
@@ -51,5 +63,9 @@ __all__ = [
     "ProviderNotFoundError",
     "ProviderResult",
     "ProviderUnavailableError",
+    "RouteDecision",
+    "RouteExecutionError",
+    "RouteRequest",
+    "RouteTargetType",
     "TaskComplexity",
 ]

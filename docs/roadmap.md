@@ -32,12 +32,12 @@
     - Milestone 5.6: Execution Mode & Model Capability Foundation ✅
     - Milestone 5.7: Local Provider Implementation (Ollama) ✅
     - Milestone 5.8: RAM-Aware Memory Lifecycle Manager ✅
+    - Milestone 5.9: Intelligent Task-to-Model Router (`ModelRouter`) ✅
 - **CURRENT**:
-  - Phase 5 in progress. Milestone 5.8 (RAM-Aware Memory Lifecycle Manager) complete.
+  - Phase 5 in progress. Milestone 5.9 (Intelligent Task-to-Model Router) complete.
 - **NEXT**:
   - **Phase 5 — Concrete Providers, CRM Foundation & Routing**:
-    - Milestone 5.9: Intelligent Task-to-Model Router (`ModelRouter`) (NEXT)
-    - Milestone 5.10: First CRM Agent Integration with Dynamic Model Routing
+    - Milestone 5.10: First CRM Agent Integration with Dynamic Model Routing (NEXT)
 - **FUTURE (Re-sequenced)**:
   - **Phase 6 — Reliability & Recovery**: Worker loop, crash recovery, idempotency, audit logging
   - **Phase 7 — First CRM Feature**: Leads CRUD, rule-based scoring, Sales Agent integration

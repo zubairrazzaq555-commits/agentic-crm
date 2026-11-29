@@ -100,7 +100,7 @@ class MockProvider(BaseProvider):
         return ProviderResult(
             text=text,
             provider_name=self._name,
-            model=self._model_name,
+            model=kwargs.get("model", self._model_name),
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             total_tokens=prompt_tokens + completion_tokens,

@@ -50,8 +50,8 @@ PROGRESS
 │   ├── 5.6 Execution Mode & Models   ✅  (ExecutionMode, ModelTier, TaskComplexity, ModelDescriptor, settings guards)
 │   ├── 5.7 Local Provider (Ollama)   ✅  (OllamaProvider, local SLM execution, model detection, zero cost)
 │   ├── 5.8 RAM & Lifecycle Mgr       ✅  (ModelLifecycleManager, single-residency load/unload, budget gates)
-│   ├── 5.9 Task-to-Model Router      ⏳  (NEXT: Capability-based routing & fallback chain)
-│   └── 5.10 Hybrid Benchmarks        ⏳  (End-to-end routing benchmarks)
+│   ├── 5.9 Task-to-Model Router      ✅  (ModelRouter, hardware/mode/health filtering, scoring, atomic leases)
+│   └── 5.10 CRM Agent Routing        ⏳  (NEXT: First CRM Agent Integration with Dynamic Model Routing)
 │
 ├── Phase 6 — Reliability & Recovery  ⏳  (Worker, Idempotency, Audit)
 ├── Phase 7 — First CRM Feature       ⏳  (Leads CRUD, Scoring, Integration)
@@ -272,3 +272,7 @@ Resolution: <one-line description>
 | 2026-10-31 | Milestone 5.3: Complete CRM Agent Hierarchy Design implemented (`docs/CRM_AGENT_HIERARCHY.md`). 392 tests passed (exit code 0). Committed and pushed as `4196f50`. |
 | 2026-10-31 | Milestone 5.4: CRM Core Database & Sales Data Foundation implemented (Leads, Accounts, Contacts, Opps, Deals schemas, repos, services, tools). 425 tests passed (exit code 0). |
 | 2026-10-31 | Milestone 5.5: Sales Agent Execution & CRM Integration implemented (real CRM operations, intent extraction, LangGraph integration, CLI execution). 441 tests passed (exit code 0). |
+| 2026-11-08 | Milestone 5.6: Execution Mode & Model Capability Foundation implemented. 466 tests passed (exit code 0). |
+| 2026-11-08 | Milestone 5.7: Ollama Local Provider implemented. 484 tests passed (exit code 0). Committed and pushed as `47cbbcf`. |
+| 2026-11-09 | Milestone 5.8: RAM-Aware Model Lifecycle Manager implemented. 515 tests passed (exit code 0). Committed and pushed as `3a627c3`. |
+| 2026-11-29 | Milestone 5.9: Dynamic Model Router implemented (ModelRouter, hardware/mode/health filtering, scoring, atomic leases, fallback handlers). 533 tests passed (exit code 0). |

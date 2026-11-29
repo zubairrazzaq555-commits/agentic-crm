@@ -22,8 +22,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import asynccontextmanager
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional
 
 from src.config import HardwareProfile, get_settings
 from src.providers.base import ModelDescriptor
@@ -80,10 +81,11 @@ class ModelLifecycleManager:
     """RAM-aware local model lifecycle manager.
 
     Coordinates model reservations, lazy loading, single-model residency,
-    and eviction for local providers (such as OllamaProvider).
+    active inference leases, and eviction for local providers (such as OllamaProvider).
 
-    Decoupled from routing: this manager tracks resource allocation and
-    lifecycle states; it does not make routing or task decisions.
+    Decoupled from routing: this manager tracks resource allocation,
+    concurrency coordination, and lifecycle states; it does not make routing
+    or task decisions.
     """
 
     def __init__(
@@ -109,12 +111,19 @@ class ModelLifecycleManager:
         self._allow_multi_model = allow_multi_model
 
         self._lock = asyncio.Lock()
+        self._condition = asyncio.Condition(self._lock)
         # model_name -> ModelLoadState
         self._states: Dict[str, ModelLoadState] = {}
         # model_name -> estimated RAM in MB
         self._allocated_mb: Dict[str, int] = {}
         # Currently active model name in single-model residency
         self._active_model: Optional[str] = None
+        # model_name -> active inference lease count
+        self._active_leases: Dict[str, int] = {}
+        # model_name -> last accessed timestamp
+        self._last_accessed_at: Dict[str, float] = {}
+        # Unresolved eviction tracker
+        self._unresolved_eviction: Optional[str] = None
 
     @property
     def profile(self) -> HardwareProfile:
@@ -142,6 +151,12 @@ class ModelLifecycleManager:
 
     def get_active_model(self) -> Optional[str]:
         """Return the identifier of the currently active model under single-residency."""
+        if self._active_model is None:
+            return None
+        return self._active_model.split("::", 1)[-1]
+
+    def get_active_key(self) -> Optional[str]:
+        """Return the raw canonical key of the currently active model."""
         return self._active_model
 
     def get_loaded_models(self) -> List[str]:
@@ -160,6 +175,10 @@ class ModelLifecycleManager:
         """Check whether a model is currently in the RESERVED state."""
         return self._states.get(model_name) == ModelLoadState.RESERVED
 
+    def get_active_leases(self, model_name: str) -> int:
+        """Return the count of active inference leases for the given model."""
+        return self._active_leases.get(model_name, 0)
+
     def can_fit_model(self, descriptor: ModelDescriptor) -> bool:
         """Check whether a model's approximate RAM requirement fits within the budget.
 
@@ -172,34 +191,152 @@ class ModelLifecycleManager:
         estimated = descriptor.ram_required_mb or 2048
         return estimated <= self._budget_mb
 
+    # --------------------------------------------------------------------------
+    # Internal Helpers (Must be called while holding self._condition)
+    # --------------------------------------------------------------------------
+
+    def _is_transitional_locked(self) -> bool:
+        """Check if any model is currently LOADING or UNLOADING."""
+        return any(
+            s in (ModelLoadState.LOADING, ModelLoadState.UNLOADING)
+            for s in self._states.values()
+        )
+
+    def _has_conflicting_leases_locked(self, target_model: str) -> bool:
+        """Check if another model has active inference leases under single residency."""
+        if self._allow_multi_model:
+            return False
+        return any(
+            m != target_model and count > 0
+            for m, count in self._active_leases.items()
+        )
+
+    async def _evict_lingering_locked(
+        self,
+        target_model: str,
+        provider: Optional[Any] = None,
+    ) -> None:
+        """Evict any lingering models under single-model residency.
+
+        Releases the lock during provider I/O and re-acquires it in finally.
+        """
+        lingering = [
+            m
+            for m, s in self._states.items()
+            if m != target_model
+            and s
+            in (
+                ModelLoadState.LOADED,
+                ModelLoadState.LOADING,
+                ModelLoadState.RESERVED,
+                ModelLoadState.FAILED,
+            )
+        ]
+        for previous_model in lingering:
+            logger.info(
+                "Single-model residency: evicting model '%s' (state=%s) before acquiring '%s'.",
+                previous_model,
+                self._states[previous_model].value,
+                target_model,
+            )
+            self._states[previous_model] = ModelLoadState.UNLOADING
+            self._condition.release()
+            try:
+                if provider is not None and hasattr(provider, "unload_model"):
+                    await provider.unload_model(previous_model)
+                unload_err: Optional[BaseException] = None
+            except BaseException as exc:
+                unload_err = exc
+            finally:
+                await self._condition.acquire()
+
+            if unload_err is not None:
+                self._states[previous_model] = ModelLoadState.FAILED
+                self._active_model = None
+                self._unresolved_eviction = previous_model
+                self._condition.notify_all()
+                logger.error(
+                    "Failed to unload model '%s'. Aborting acquisition of '%s': %s",
+                    previous_model,
+                    target_model,
+                    unload_err,
+                )
+                if isinstance(unload_err, asyncio.CancelledError):
+                    raise unload_err
+                raise ModelLifecycleError(
+                    f"Failed to evict previously active model '{previous_model}': {unload_err}"
+                ) from unload_err
+
+            # Eviction succeeded
+            self._states[previous_model] = ModelLoadState.UNLOADED
+            self._allocated_mb.pop(previous_model, None)
+            if self._active_model == previous_model:
+                self._active_model = None
+            self._unresolved_eviction = None
+            self._condition.notify_all()
+
+    async def _load_target_locked(
+        self,
+        model_name: str,
+        estimated_mb: int,
+        provider: Optional[Any] = None,
+        keep_alive: Optional[str] = None,
+    ) -> None:
+        """Reserve and optionally load target model.
+
+        Releases the lock during provider I/O and re-acquires it in finally.
+        """
+        self._states[model_name] = ModelLoadState.RESERVED
+        self._active_model = model_name
+        self._allocated_mb[model_name] = estimated_mb
+
+        if provider is not None and hasattr(provider, "load_model"):
+            self._states[model_name] = ModelLoadState.LOADING
+            self._condition.release()
+            try:
+                target_keep_alive = keep_alive if keep_alive is not None else self._default_keep_alive
+                await provider.load_model(model_name, keep_alive=target_keep_alive)
+                load_err: Optional[BaseException] = None
+            except BaseException as exc:
+                load_err = exc
+            finally:
+                await self._condition.acquire()
+
+            if load_err is not None:
+                self._states[model_name] = ModelLoadState.FAILED
+                self._active_model = None
+                self._allocated_mb.pop(model_name, None)
+                self._condition.notify_all()
+                logger.error("Failed to load model '%s': %s", model_name, load_err)
+                if isinstance(load_err, asyncio.CancelledError):
+                    raise load_err
+                raise ModelLifecycleError(f"Failed to load model '{model_name}': {load_err}") from load_err
+
+            # ONLY marked as LOADED after provider.load_model() has actually succeeded!
+            self._states[model_name] = ModelLoadState.LOADED
+            self._condition.notify_all()
+            logger.info("Model '%s' is now in LOADED state (approx. %d MB).", model_name, estimated_mb)
+        else:
+            self._condition.notify_all()
+            logger.info(
+                "Model '%s' reserved in memory budget (approx. %d MB, provider not supplied; state=RESERVED).",
+                model_name,
+                estimated_mb,
+            )
+
+    # --------------------------------------------------------------------------
+    # Public Model Acquisition & Lease APIs
+    # --------------------------------------------------------------------------
+
     async def acquire_model(
         self,
         model_name: str,
         descriptor: Optional[ModelDescriptor] = None,
         provider: Optional[Any] = None,
     ) -> None:
-        """Reserve and optionally load a model into memory.
+        """Reserve and optionally load a model into memory without holding an inference lease.
 
         Enforces budget ceiling and single-model residency.
-
-        Workflow:
-            1. Approximate budget validation: raises MemoryBudgetExceededError if model exceeds budget.
-            2. Acquisition lock acquired.
-            3. If model is already LOADED and active, returns immediately.
-            4. If another model is active under single-residency:
-               - Marks previously active model as UNLOADING.
-               - Dispatches provider.unload_model(previous).
-               - On eviction failure: sets previous to FAILED, aborts acquisition without
-                 marking target model as active, and raises ModelLifecycleError.
-               - On eviction success: marks previous as UNLOADED.
-            5. Reserves target model (RESERVED).
-            6. If provider is provided:
-               - Marks target model as LOADING.
-               - Calls provider.load_model(model_name).
-               - On loading failure: marks target as FAILED, clears active model,
-                 and raises ModelLifecycleError.
-               - On loading success: marks target as LOADED.
-            7. If provider is None (reservation only): marks target as LOADED.
 
         Args:
             model_name: Target model identifier.
@@ -219,7 +356,10 @@ class ModelLifecycleManager:
                 profile=self._profile,
             )
 
-        async with self._lock:
+        async with self._condition:
+            while self._is_transitional_locked() or self._has_conflicting_leases_locked(model_name):
+                await self._condition.wait()
+
             # Check if already active and loaded/reserved
             current_state = self._states.get(model_name)
             if self._active_model == model_name:
@@ -230,76 +370,142 @@ class ModelLifecycleManager:
                     logger.debug("Model '%s' is already active and RESERVED.", model_name)
                     return
 
-            # Single-model residency: evict previously resident or failed model if different
             if not self._allow_multi_model:
-                lingering = [
-                    m
-                    for m, s in self._states.items()
-                    if m != model_name
-                    and s
-                    in (
-                        ModelLoadState.LOADED,
-                        ModelLoadState.LOADING,
-                        ModelLoadState.RESERVED,
-                        ModelLoadState.FAILED,
-                    )
-                ]
-                for previous_model in lingering:
-                    logger.info(
-                        "Single-model residency: evicting model '%s' (state=%s) before acquiring '%s'.",
-                        previous_model,
-                        self._states[previous_model].value,
-                        model_name,
-                    )
-                    self._states[previous_model] = ModelLoadState.UNLOADING
-                    if provider is not None and hasattr(provider, "unload_model"):
-                        try:
-                            await provider.unload_model(previous_model)
-                        except Exception as exc:
-                            self._states[previous_model] = ModelLoadState.FAILED
-                            self._active_model = None
-                            logger.error(
-                                "Failed to unload model '%s'. Aborting acquisition of '%s': %s",
-                                previous_model,
-                                model_name,
-                                exc,
-                            )
-                            raise ModelLifecycleError(
-                                f"Failed to evict previously active model '{previous_model}': {exc}"
-                            ) from exc
+                await self._evict_lingering_locked(model_name, provider)
 
-                    # Eviction succeeded
-                    self._states[previous_model] = ModelLoadState.UNLOADED
-                    self._allocated_mb.pop(previous_model, None)
-                    if self._active_model == previous_model:
+            await self._load_target_locked(
+                model_name=model_name,
+                estimated_mb=estimated_mb,
+                provider=provider,
+                keep_alive=self._default_keep_alive,
+            )
+
+    async def acquire_lease(
+        self,
+        model_name: str,
+        descriptor: Optional[ModelDescriptor] = None,
+        provider: Optional[Any] = None,
+        keep_alive: Optional[str] = None,
+    ) -> None:
+        """Atomically acquire model residency and increment active inference lease.
+
+        Blocks while conflicting models have active leases or transitions.
+        """
+        estimated_mb = descriptor.ram_required_mb if descriptor and descriptor.ram_required_mb else 2048
+        if estimated_mb > self._budget_mb:
+            raise MemoryBudgetExceededError(
+                model_name=model_name,
+                required_mb=estimated_mb,
+                budget_mb=self._budget_mb,
+                profile=self._profile,
+            )
+
+        async with self._condition:
+            while self._is_transitional_locked() or self._has_conflicting_leases_locked(model_name):
+                await self._condition.wait()
+
+            # Check if already active and loaded/reserved
+            if self._active_model == model_name:
+                if self._states.get(model_name) == ModelLoadState.LOADED:
+                    self._active_leases[model_name] = self._active_leases.get(model_name, 0) + 1
+                    self._last_accessed_at[model_name] = asyncio.get_event_loop().time()
+                    return
+                if self._states.get(model_name) == ModelLoadState.RESERVED and (provider is None or not hasattr(provider, "load_model")):
+                    self._active_leases[model_name] = self._active_leases.get(model_name, 0) + 1
+                    self._last_accessed_at[model_name] = asyncio.get_event_loop().time()
+                    return
+
+            if not self._allow_multi_model:
+                await self._evict_lingering_locked(model_name, provider)
+
+            await self._load_target_locked(
+                model_name=model_name,
+                estimated_mb=estimated_mb,
+                provider=provider,
+                keep_alive=keep_alive or self._default_keep_alive,
+            )
+
+            self._active_leases[model_name] = self._active_leases.get(model_name, 0) + 1
+            self._last_accessed_at[model_name] = asyncio.get_event_loop().time()
+            self._condition.notify_all()
+
+    async def release_lease(
+        self,
+        model_name: str,
+        provider: Optional[Any] = None,
+    ) -> None:
+        """Decrement active inference lease count for a model.
+
+        If lease count drops to zero and default_keep_alive is '0', evicts the model.
+        """
+        async with self._condition:
+            leases = self._active_leases.get(model_name, 0)
+            if leases > 0:
+                self._active_leases[model_name] = leases - 1
+                if self._active_leases[model_name] == 0:
+                    self._active_leases.pop(model_name, None)
+            self._condition.notify_all()
+
+            # If zero leases and keep_alive is strictly '0', unload immediately
+            if self._active_leases.get(model_name, 0) == 0 and str(self._default_keep_alive).strip() == "0":
+                if provider is not None and hasattr(provider, "unload_model") and self._states.get(model_name) in (ModelLoadState.LOADED, ModelLoadState.RESERVED):
+                    self._states[model_name] = ModelLoadState.UNLOADING
+                    self._condition.release()
+                    try:
+                        await provider.unload_model(model_name)
+                        unload_err: Optional[BaseException] = None
+                    except BaseException as exc:
+                        unload_err = exc
+                    finally:
+                        await self._condition.acquire()
+
+                    if unload_err is not None:
+                        self._states[model_name] = ModelLoadState.FAILED
                         self._active_model = None
+                        self._condition.notify_all()
+                        logger.error("Failed to unload model '%s' on zero leases: %s", model_name, unload_err)
+                        if isinstance(unload_err, asyncio.CancelledError):
+                            raise unload_err
+                        raise ModelLifecycleError(f"Failed to unload model '{model_name}': {unload_err}") from unload_err
 
-            # Phase 1: Reservation
-            self._states[model_name] = ModelLoadState.RESERVED
-            self._active_model = model_name
-            self._allocated_mb[model_name] = estimated_mb
-
-            # Phase 2: Loading (if provider supplied)
-            if provider is not None and hasattr(provider, "load_model"):
-                self._states[model_name] = ModelLoadState.LOADING
-                try:
-                    await provider.load_model(model_name, keep_alive=self._default_keep_alive)
-                except Exception as exc:
-                    self._states[model_name] = ModelLoadState.FAILED
-                    self._active_model = None
+                    self._states[model_name] = ModelLoadState.UNLOADED
                     self._allocated_mb.pop(model_name, None)
-                    logger.error("Failed to load model '%s': %s", model_name, exc)
-                    raise ModelLifecycleError(f"Failed to load model '{model_name}': {exc}") from exc
+                    if self._active_model == model_name:
+                        self._active_model = None
+                    self._condition.notify_all()
+                    logger.info("Model '%s' evicted after inference lease reached zero.", model_name)
+                elif self._states.get(model_name) in (ModelLoadState.LOADED, ModelLoadState.RESERVED):
+                    self._states[model_name] = ModelLoadState.UNLOADED
+                    self._allocated_mb.pop(model_name, None)
+                    if self._active_model == model_name:
+                        self._active_model = None
+                    self._condition.notify_all()
+                    logger.info("Model '%s' unloaded (reservation cleared) after inference lease reached zero.", model_name)
 
-                # ONLY marked as LOADED after provider.load_model() has actually succeeded!
-                self._states[model_name] = ModelLoadState.LOADED
-                logger.info("Model '%s' is now in LOADED state (approx. %d MB).", model_name, estimated_mb)
-            else:
-                logger.info(
-                    "Model '%s' reserved in memory budget (approx. %d MB, provider not supplied; state=RESERVED).",
-                    model_name,
-                    estimated_mb,
-                )
+    @asynccontextmanager
+    async def inference_lease(
+        self,
+        model_name: str,
+        descriptor: Optional[ModelDescriptor] = None,
+        provider: Optional[Any] = None,
+        keep_alive: Optional[str] = None,
+    ) -> AsyncIterator[None]:
+        """Async context manager guaranteeing an active inference lease during code execution.
+
+        Usage:
+            async with lifecycle_manager.inference_lease(model_name, descriptor, provider):
+                result = await provider.generate(prompt, model=model_name)
+        """
+        await self.acquire_lease(
+            model_name=model_name,
+            descriptor=descriptor,
+            provider=provider,
+            keep_alive=keep_alive,
+        )
+        try:
+            yield
+        finally:
+            await self.release_lease(model_name, provider=provider)
 
     async def release_model(
         self,
@@ -313,32 +519,51 @@ class ModelLifecycleManager:
             provider: Optional provider instance to execute unload_model.
 
         Raises:
-            ModelLifecycleError: If the provider unload operation fails.
+            ModelLifecycleError: If active leases exist or provider unload fails.
         """
-        async with self._lock:
+        async with self._condition:
+            if self._active_leases.get(model_name, 0) > 0:
+                raise ModelLifecycleError(
+                    f"Cannot release model '{model_name}': {self._active_leases[model_name]} active inference lease(s)."
+                )
+
             current_state = self._states.get(model_name)
             if current_state in (ModelLoadState.UNLOADED, None):
                 logger.debug("Model '%s' is already UNLOADED.", model_name)
                 return
 
             self._states[model_name] = ModelLoadState.UNLOADING
-            if provider is not None and hasattr(provider, "unload_model"):
-                try:
+            self._condition.release()
+            try:
+                if provider is not None and hasattr(provider, "unload_model"):
                     await provider.unload_model(model_name)
-                except Exception as exc:
-                    self._states[model_name] = ModelLoadState.FAILED
-                    logger.error("Failed to unload model '%s': %s", model_name, exc)
-                    raise ModelLifecycleError(f"Failed to unload model '{model_name}': {exc}") from exc
+                unload_err: Optional[BaseException] = None
+            except BaseException as exc:
+                unload_err = exc
+            finally:
+                await self._condition.acquire()
+
+            if unload_err is not None:
+                self._states[model_name] = ModelLoadState.FAILED
+                self._condition.notify_all()
+                logger.error("Failed to unload model '%s': %s", model_name, unload_err)
+                if isinstance(unload_err, asyncio.CancelledError):
+                    raise unload_err
+                raise ModelLifecycleError(f"Failed to unload model '{model_name}': {unload_err}") from unload_err
 
             self._states[model_name] = ModelLoadState.UNLOADED
             self._allocated_mb.pop(model_name, None)
             if self._active_model == model_name:
                 self._active_model = None
+            self._condition.notify_all()
             logger.info("Model '%s' is now UNLOADED.", model_name)
 
     async def evict_all(self, provider: Optional[Any] = None) -> None:
         """Evict all resident models from memory."""
-        async with self._lock:
+        async with self._condition:
+            if any(count > 0 for count in self._active_leases.values()):
+                raise ModelLifecycleError("Cannot evict_all while active inference leases exist.")
+
             active_models = [
                 m
                 for m, s in self._states.items()
@@ -352,17 +577,24 @@ class ModelLifecycleManager:
             ]
             for model_name in active_models:
                 self._states[model_name] = ModelLoadState.UNLOADING
-                if provider is not None and hasattr(provider, "unload_model"):
-                    try:
+                self._condition.release()
+                try:
+                    if provider is not None and hasattr(provider, "unload_model"):
                         await provider.unload_model(model_name)
-                    except Exception as exc:
-                        self._states[model_name] = ModelLoadState.FAILED
-                        logger.warning("Error during evict_all for model '%s': %s", model_name, exc)
-                        continue
+                    unload_err: Optional[BaseException] = None
+                except BaseException as exc:
+                    unload_err = exc
+                finally:
+                    await self._condition.acquire()
+
+                if unload_err is not None:
+                    self._states[model_name] = ModelLoadState.FAILED
+                    logger.warning("Error during evict_all for model '%s': %s", model_name, unload_err)
+                    continue
 
                 self._states[model_name] = ModelLoadState.UNLOADED
                 self._allocated_mb.pop(model_name, None)
 
             self._active_model = None
+            self._condition.notify_all()
             logger.info("All active models evicted.")
-
